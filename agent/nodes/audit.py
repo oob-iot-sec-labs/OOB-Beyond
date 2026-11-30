@@ -31,6 +31,11 @@ def audit_node(state: FirmwareAuditState) -> dict:
                 sink_address=str(item["sink_address"]),
                 callers=[str(value) for value in item.get("callers", [])],
                 call_sites=[str(value) for value in item.get("call_sites", [])],
+                call_paths=[
+                    [str(function) for function in path.get("functions", [])]
+                    for path in item.get("call_paths", [])
+                    if isinstance(path, dict) and isinstance(path.get("functions", []), list)
+                ],
                 input_sources=[
                     str(source.get("function", source))
                     if isinstance(source, dict) else str(source)

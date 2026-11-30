@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "session_id": "emu-000000000000",
+  "base_url": "http://127.0.0.1:18080",
+  "case_id": "external-command-marker",
+  "title": "由本地客户端发送请求的标记验证",
+  "marker_root": "/firmware/tmp"
+}

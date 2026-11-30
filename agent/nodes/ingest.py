@@ -5,7 +5,7 @@ from pathlib import Path
 
 from agent.states import BinaryTarget, FirmwareAuditState, FirmwareMeta
 from agent.agents.recovery import recover
-from agent.formats import identify_binary
+from firmware_analysis.formats import identify_binary
 
 
 def _detect_architecture(header: bytes) -> str | None:

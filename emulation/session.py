@@ -4,7 +4,6 @@ import argparse
 import base64
 import fcntl
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,8 @@ import termios
 import time
 import tty
 import uuid
+
+from tools.progress import emit_progress, summarize_readiness
 
 if __package__:
     from .environment import resolve
@@ -110,6 +111,7 @@ def prepare_inputs(args):
                                 bootstrap=getattr(args, "adapt", False))
     if plan["state"] == "NEEDS_ENVIRONMENT":
         from emulation.build import prepare_environment
+        emit_progress("emulation.environment", "正在准备通用仿真环境，首次构建可能耗时较长")
         result = prepare_environment(plan["requirements"], args.build_environment, args.build_timeout, args.jobs)
         if result["state"] != "ENVIRONMENT_AVAILABLE":
             return {**plan, **result}
@@ -129,9 +131,13 @@ def start(args):
     configuration = dict(vars(args))
     configuration["firmware"] = str(args.firmware.resolve())
     configuration["profile"] = profile
+    if os.environ.get("IOT_CHAT_OWNER"):
+        configuration["chat_owner"] = os.environ["IOT_CHAT_OWNER"]
     save(report / "config.json", configuration)
     save(report / "status.json", {"session_id": session_id, "state": "STARTING", "created": time.time(),
                                   "evidence": str(report), "limitations": profile["limitations"]})
+    emit_progress("emulation.start", "仿真会话已创建，正在启动后台任务", session_id=session_id,
+                  state="STARTING", evidence=str(report))
     with (report / "worker.log").open("ab") as log:
         subprocess.Popen([sys.executable, "-m", "emulation.session", "--worker", session_id],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=ROOT)
@@ -273,11 +279,26 @@ def worker(session_id):
     channel = None
     server = None
     expiry = state["created"] + config["timeout"]
+    last_progress = None
 
     def update(**changes):
+        nonlocal last_progress
         state.update(changes)
         state["updated"] = time.time()
         save(report / "status.json", state)
+        readiness_summary = summarize_readiness(state.get("readiness"))
+        observation = (state.get("state"), readiness_summary)
+        if observation != last_progress:
+            messages = {"BOOTING": "正在启动虚拟机并等待控制通道", "INITIALIZING": "控制通道已连接，正在初始化服务",
+                        "ADAPTING": "正在执行服务适配", "WAITING_ADAPTATION": "正在等待服务验收",
+                        "READY": "服务已通过就绪验收", "DEGRADED": "服务验收退化，正在重新检查",
+                        "STOPPING": "正在停止仿真", "STOPPED": "仿真已停止",
+                        "FAILED": "仿真失败，请查看证据日志", "EXPIRED": "仿真会话已到期"}
+            emit_progress("emulation.readiness" if readiness_summary else "emulation.state",
+                          messages.get(state.get("state"), "仿真状态已更新"),
+                          session_id=session_id, state=state.get("state"),
+                          readiness=readiness_summary, evidence=str(report))
+            last_progress = observation
 
     def check():
         if (report / "stop.request").exists():
@@ -333,7 +354,7 @@ def worker(session_id):
             raise RuntimeError("SSH missing; rebuild the session-capable Buildroot baseline")
         guest.upload_script(config["profile"]["startup_script"])
         result = guest.execute("sh /tmp/oob-adapter.sh", 90)
-        startup_ok = result["exit_code"] == 0
+        update(startup_exit_code=result["exit_code"])
         guest_ip = config["profile"]["guest_ip_" + config["network"]]
         network = f"ifconfig eth0 {guest_ip} netmask {config['profile']['netmask']} up"
         if config["network"] == "local":
@@ -353,7 +374,7 @@ def worker(session_id):
         (report / "known_hosts").write_text(f"[{host}]:{port} {key.group(0)}\n")
         ssh = connection(report, config, guest_ip)
         access = check_access(guest, ssh, config, report, check)
-        update(state="WAITING_ADAPTATION", guest_ip=guest_ip, **access,
+        update(state="INITIALIZING", guest_ip=guest_ip, **access,
                next_steps=[f"python3 main.py emulate console {session_id}",
                            f'python3 main.py emulate exec {session_id} --command "ip addr; ip route; netstat -lnt"'] +
                           ([f"python3 main.py emulate resume {session_id} (when waiting/degraded)"] if config.get("adapt") else []),
@@ -363,34 +384,13 @@ def worker(session_id):
             from emulation.adaptation import adapt
             adaptation_result = adapt(guest, config, report, check, update)
             access = check_access(guest, ssh, config, report, check)
-        probe = config["profile"].get("http_probe")
-        http_url = None
-        evidence = {"status": None}
-        http_ok = True
-        if probe:
-            http_port = probe["port"] if config["network"] == "tap" else config["http_port"]
-            http_connection = http.client.HTTPConnection(host, http_port, timeout=10)
-            try:
-                http_connection.request("GET", probe["path"])
-                response = http_connection.getresponse()
-                evidence = {"status": response.status, "headers": response.getheaders(),
-                            "body_prefix": response.read(4096).decode(errors="replace")}
-                save(report / "http.json", evidence)
-                http_url = f"http://{host}:{http_port}{probe['path']}"
-            except (OSError, http.client.HTTPException) as error:
-                http_ok = False
-                save(report / "http.json", {"error": str(error)})
-            finally:
-                http_connection.close()
+        from emulation.readiness import ReadinessMonitor
+        readiness = ReadinessMonitor(config, report, host)
         server = socket.socket(socket.AF_UNIX)
         server.bind(str(run / "execute.sock"))
         server.listen(1)
         server.settimeout(0.25)
-        service_ok = (adaptation_result["success"] if adaptation_result else
-                      startup_ok and not config["profile"].get("adaptation_required", False))
-        update(state="READY" if service_ok and http_ok else "WAITING_ADAPTATION",
-               adaptation=adaptation_result, guest_ip=guest_ip, **access, http=http_url,
-               http_status=evidence["status"],
+        update(**readiness.sample(guest), adaptation=adaptation_result, guest_ip=guest_ip, **access,
                stop=f"python3 main.py emulate stop {session_id}")
         next_health = time.monotonic() + 10
         next_access = time.monotonic() + 30
@@ -404,27 +404,25 @@ def worker(session_id):
                 config.setdefault("_adapt_history", []).append({"resume": "User requested continuation. Inspect current processes before starting anything; do not duplicate services."})
                 recovered = adapt(guest, config, report, check, update)
                 access = check_access(guest, ssh, config, report, check)
-                update(state="READY" if recovered["success"] and http_ok else "WAITING_ADAPTATION",
-                       adaptation=recovered, **access)
+                readiness.reset()
+                update(**readiness.sample(guest), adaptation=recovered, **access)
                 next_health = time.monotonic() + 10
             if time.monotonic() >= next_access:
                 update(**check_access(guest, ssh, config, report, check))
                 next_access = time.monotonic() + 30
-            if state["state"] == "READY" and config.get("adapt") and time.monotonic() >= next_health:
-                from emulation.adaptation import health, append_event
-                measurement = health(guest, config["expect_process"], config["expect_port"])
-                append_event(report, "health.jsonl", {"time": time.time(), **measurement})
-                if not measurement["ok"]:
-                    update(state="DEGRADED", health_failures=measurement["failures"])
+            if time.monotonic() >= next_health:
+                was_ready = state["state"] == "READY"
+                measurement = readiness.sample(guest)
+                update(**measurement)
+                if was_ready and not measurement["readiness"]["ok"] and config.get("adapt"):
                     if (config.get("_adapt_rounds_used", 0) < config["adapt_rounds"] and
                             time.monotonic() < config.get("_adapt_deadline", 0)):
                         from emulation.adaptation import adapt
                         config.setdefault("_adapt_history", []).append({"health_regression": measurement})
                         recovered = adapt(guest, config, report, check, update)
                         access = check_access(guest, ssh, config, report, check)
-                        update(state="READY" if recovered["success"] and http_ok else "WAITING_ADAPTATION",
-                               adaptation=recovered, **access,
-                               health_failures=[] if recovered["success"] else measurement["failures"])
+                        readiness.reset()
+                        update(**readiness.sample(guest), adaptation=recovered, **access)
                 next_health = time.monotonic() + 10
             try:
                 client, _ = server.accept()
@@ -535,15 +533,17 @@ def main(argv=None):
     parser.add_argument("--observe-seconds", type=int, default=60)
     args = parser.parse_args(argv)
     try:
+        if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) for name in args.expect_process):
+            raise ValueError("Invalid expected process name")
+        if any(not 1 <= port <= 65535 for port in args.expect_port):
+            raise ValueError("Invalid expected TCP port")
+        if not 5 <= args.observe_seconds <= 120:
+            raise ValueError("Observation window must be 5–120 seconds")
         if args.adapt:
             from agent.llm import load_env_file
             load_env_file(ROOT / ".env")
             if not args.goal.strip() or not (args.expect_process or args.expect_port):
                 raise ValueError("--adapt requires --goal and at least one --expect-process or --expect-port acceptance check")
-            if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) for name in args.expect_process):
-                raise ValueError("Invalid expected process name")
-            if any(not 1 <= port <= 65535 for port in args.expect_port):
-                raise ValueError("Invalid expected TCP port")
             if not 1 <= args.adapt_rounds <= 40 or not 30 <= args.adapt_timeout <= 3600 or not 5 <= args.observe_seconds <= 120:
                 raise ValueError("Adaptation limits: 1–40 rounds, 30–3600 seconds, observation window 5–120 seconds")
             if not args.plan and not args.prepare and not os.getenv("OPENAI_API_KEY"):

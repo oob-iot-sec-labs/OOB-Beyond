@@ -1,6 +1,45 @@
 # IoT Firmware Security Agent Architecture
 
+## Shared firmware analysis (implemented 2026-11-30)
+
+`firmware_analysis` owns format recognition, low-level ELF observations,
+filesystem candidate discovery and extraction. `main.py firmware` exposes
+inspection and explicit extraction without importing audit, emulation or LLM
+workflows. Static ingest/unpack and emulation preparation reuse this package;
+`agent.formats` and `tools.extraction` retain compatibility imports.
+
+The strict binary recognizer and the lenient ELF observation remain separate
+APIs to preserve existing callers' semantics. Emulation retains backend,
+MIPS ABI/loader, asset and runtime readiness policy. Static analysis retains
+target selection and vulnerability reasoning. Neither policy belongs in the
+shared firmware layer.
+
+The versioned result records source SHA256, observations, candidate paths,
+tool diagnostics and optional transformation provenance. Candidate directories
+left by failed extraction are `NEEDS_REVIEW`, unless corresponding successful
+extraction evidence exists. Successful extraction does not prove completeness
+or runtime compatibility. Directory discovery is heuristic and may include
+nested `/usr` trees; it does not select the runtime rootfs.
+
+`FirmwareTransform` is an explicit trusted Python extension point for future
+vendor decoding/decryption. It requires a fresh output directory and records
+the returned file's hash. It is not a plugin sandbox. No crypto implementation,
+automatic encryption detection, full partition inventory or unified firmware
+architecture/ABI inventory is implemented yet.
+
 ## Purpose
+
+The implemented natural-language entrypoint is `main.py chat`:
+`orchestration.models` defines allowlisted typed actions, `session` performs
+bounded LLM planning and records each turn, and `runtime` dispatches to existing
+module interfaces. A bounded synchronous loop calls tools and feeds observations
+back to the model until it answers or reaches a stop condition. Manual mode
+retains single-operation preview and `/run`. History is compacted under a
+configurable character budget; the current goal is retained separately.
+This coordinator is separate from the static Supervisor, which selects a
+binary. No new framework dependency or persistent session resumption is added.
+Module results remain authoritative.
+See [interaction and LLM responsibilities](INTERACTION.md) for current behavior.
 
 This project provides an interactive, multi-agent security auditing system for IoT firmware. Users describe an audit task in natural language. A supervisor agent creates a structured plan and coordinates specialist agents that use deterministic security tools.
 
@@ -175,11 +214,37 @@ Terminal states are `COMPLETED`, `FAILED`, and `CANCELLED`. Each agent has its o
 
 ## Reusable emulation environment
 
+### Independent dynamic verification v1
+
+`main.py dynamic TASK.json` dispatches `DynamicAnalysisAgent` using the versioned contracts in `agent/dynamic_models.py`. The Agent orchestrates the existing EmulationAgent and deterministic HTTP/guest tools in `tools/dynamic_runtime.py`. It requires an explicit base URL and either an existing session or an EmulationTask; it waits for READY, runs cases serially, and produces a separate evidence report even on environment failure. It does not change static findings.
+
+HTTP observations and command-marker verification have distinct outcomes. A command-marker case establishes absence of a unique file before dispatch, checks its token via the independent guest control channel afterwards and removes it. The observer does not create the marker. Failed cleanup or lost readiness stops subsequent cases. Created sessions are stopped by default; borrowed sessions are left running. Cookie state is isolated between cases, redirects and host proxies are disabled, and response storage is bounded. Use only cases whose side effects are explicitly understood; automatic cleanup currently covers only markers, not arbitrary application state.
+
+This initial DynamicAnalysisAgent uses no LLM. Authentication token extraction, syscall tracing, crash attribution, payload generation, snapshot reset and automatic static-to-dynamic dispatch are future capabilities. VERIFIED means the configured marker rule was satisfied, not a general proof about every version or execution path. User instructions are in [the emulation guide](EMULATION.md#独立动态验证).
+
 ### Goal and current boundary
 
 A fresh installation should eventually guide a user from firmware input through dependency checks, extraction, environment selection/preparation, startup, diagnosis and terminal access without requiring an external procedure. Human assistance and unsupported-device outcomes remain legitimate, explicit results. Local successful cases are reusable caches, not prerequisites bundled with the public tool.
 
 Currently implemented: independent sessions, a versioned adapter/environment protocol, shared firmware extraction, rootfs inspection, local data-disk creation/cache, explicit service selection and generated adapters, conservative environment matching, checksums, an opt-in Buildroot provider, guest script injection, SSH/console access, bounded LLM adaptation and cleanup. The unified natural-language interface remains pending. Fresh installations no longer require a private device case for preparation, but unsupported filesystems/architectures, encryption and vendor dependencies still require explicit intervention. Cold construction of all environments and arbitrary-firmware startup are not claimed as validated.
+
+Ghidra sink evidence now includes bounded reverse call paths (up to four function levels, at most 256 paths per sink) with function names and call sites. Cyclic paths are discarded. Legacy immediate `callers` and `call_sites` fields remain in the evidence contract. The depth and path limits prevent analysis blowup; indirect calls, unresolved thunks, cross-binary edges and data-flow constraints remain explicit analysis gaps rather than inferred facts.
+
+### Capability, agent and workflow boundaries
+
+The project uses three explicit boundaries:
+
+- **Tools/Skills** provide deterministic capabilities such as extraction, file identification, Ghidra scanning, disk creation, QEMU control, process/port checks and report writing. They have narrow contracts, no autonomous planning and can be tested independently.
+- **Professional Agents** make bounded decisions within one domain, call the relevant Skills, handle uncertainty and return evidence-backed structured results. `EmulationAgent`, `VulnerabilityAgent` and `DynamicAnalysisAgent` are peers; each may have its own model policy and budget.
+- **Supervisor and workflow** translate user intent into structured tasks, schedule peer Agents, handle state transitions, pause/resume and human intervention. LangGraph coordinates state and conditions; it does not replace the domain logic of an Agent.
+
+Emulation and dynamic analysis remain separate. `EmulationAgent` prepares and stabilizes a runnable guest service and reports access/readiness evidence. `DynamicAnalysisAgent` performs runtime requests and marker evidence collection; tracing and crash attribution remain future capabilities. A runnable service is not treated as proof of a vulnerability. The existing preparation, QEMU session and guest adaptation modules are reusable Emulation Skills; `agent/agents/emulation.py` is their structured protocol facade and does not duplicate QEMU logic.
+
+The EmulationAgent accepts an `EmulationTask` and returns an `EmulationResult`. It converts a validated task into the existing `main.py emulate` command, starts the managed session, parses the initial JSON state and returns without waiting for the session lifetime. Local mode adds loopback forwarding ports; TAP mode adds only the selected TAP interface and never adds host forwarding. Adaptation requires both a natural-language goal and at least one independent process or listener acceptance check. The supervisor or caller polls the returned session ID with the existing status interface. A failed adaptation is still recorded in the final report so that emulation failure cannot hide the static audit result.
+
+The integration is explicit, not autonomous natural-language dispatch. `main.py --firmware INPUT --emulation-task TASK.json` supplies an optional task to the audit graph. After successful static analysis the graph runs emulation, then writes a report even if emulation fails. Without that option the static route is unchanged. Reports contain a session snapshot; later worker transitions do not rewrite it. `EmulationAgent.status(session_id)`, `.resume(session_id)` and `.stop(session_id)` expose session control to future supervisors. Independent `main.py emulate` remains supported.
+
+Foreground extraction and optional construction use the existing preparation/build budgets rather than a short wrapper timeout. The Agent returns after foreground preparation and background session launch, not after READY. Model-driven adaptation remains in the existing bounded guest worker. Dynamic vulnerability validation and automatic supervisor polling/dispatch remain future work.
 
 ### Public tool versus private local assets
 

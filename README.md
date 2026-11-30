@@ -103,11 +103,47 @@ venv/bin/python main.py --input rootfs/ --input-type directory
 
 架构与演进方向见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。当前单个二进制的正常分析流程不调用 LLM。
 
+## 自然语言工作台
+
+```bash
+venv/bin/python main.py chat
+```
+
+用自然语言选择固件识别/解包、静态审计、仿真计划/准备/启动、会话管理或外部动态验证。默认自动执行有界工具循环，观察结果后继续或回答；缺参数时追问。`/reset` 清空上下文，`--manual` 可切换为查看计划后 `/run` 执行。无需手写 JSON，原有命令入口继续可用。
+
+单次调用使用 `main.py chat --message '只识别 firmware/example.bin'`，加 `--execute` 启用执行循环。默认每轮最多 6 次工具调用，历史字符预算 48000，超预算压缩旧记录；退出后不恢复会话。自然语言规划需要配置模型连接，结果状态由各模块代码判定。配置和轻量 harness 设计见 [docs/INTERACTION.md](docs/INTERACTION.md)。
+
+退出聊天会停止该聊天创建的仿真及工具进程，保留报告；借用的已有仿真保持运行。`quit`、`/quit`、EOF 和单次调用结束均执行清理，结果记录于聊天目录的 `cleanup.json`。需要持续运行仿真时，请保持交互聊天打开，或使用独立仿真命令。
+
+终端默认显示中文进度、结果摘要和最终回答；需要结构化输出时加 `--json`，输出为 JSON Lines。详细报告继续保存完整 JSON。
+
+执行工具时实时显示阶段、等待时长和验收原因；约 10 秒无新事件会提示最近状态。聊天启动仿真后会有时限地跟踪 READY，超时交还输入且不自动停止仿真；具体等待边界和进度记录见 [交互说明](docs/INTERACTION.md)。
+
+`/context` 查看历史与摘要占用（默认 48000 字符）和最近模型用量。每次规划显示输入、输出及缓存 tokens；服务端缺失缓存统计时显示“未知”。固定规则与工具定义前置以帮助复用请求前缀，实际命中由模型服务决定。
+
 ## 阅读审计报告
 
 新报告保存在运行目录的 `reports/` 中，命名为 `目标名称_审计报告_YYYYMMDD_HHMMSS_微秒`（本地时间）。每次生成同名 `.md` 和 `.json`：Markdown 用于阅读摘要、总控决策和待验证线索，JSON 保留完整候选目标及详细数据。危险函数引用不等于已确认漏洞；当前日志也不能完整证明所有工具成功执行。
 
+## 独立固件分析
+
+固件格式识别与解包由共享 `firmware_analysis` 层提供，供静态审计和仿真准备复用。独立入口不加载审计工作流、LLM 或仿真模块：
+
+```bash
+python3 main.py firmware firmware/example.bin
+python3 main.py firmware firmware/example.bin --extract-to reports/firmware/example-run
+python3 main.py firmware path/to/rootfs
+```
+
+默认只读识别并输出 JSON（SHA256、文件头观察）；显式 `--extract-to` 才解包，目标目录必须尚不存在。目录输入仅枚举文件系统候选，不接受 `--extract-to`。
+
+结果状态为 `INSPECTED`、`EXTRACTED`、`NEEDS_REVIEW` 或 `FAILED`。`EXTRACTED` 表示候选目录具有对应工具成功退出的证据，不保证文件完整、可启动或无漏洞；部分解包也会保留候选及工具输出，但标为 `NEEDS_REVIEW`。仅 `FAILED` 返回非零退出码，自动化调用还需检查状态及 `tool_results`。
+
+当前镜像头可能报告 `opaque`；架构观察主要针对 ELF，文件系统头提示仅覆盖 SquashFS，未实现完整镜像分区/ABI 清单或通用加密识别。Python API 提供显式 `FirmwareTransform` 扩展接口，尚无内置加解密实现，不自动加载插件。
+
 ## 独立固件仿真
+
+动态验证入口：`python3 main.py dynamic TASK.json`。支持复用仿真会话或先启动仿真，串行执行用户用例、HTTP 观察及命令执行唯一标记验证。参见 [动态验证用法](docs/EMULATION.md#独立动态验证) 和 [HTTP 观察示例](examples/dynamic-http.json)。
 
 完整操作示例见 [HG532 仿真使用指南](docs/EMULATION.md)，包含 TAP 配置、模型适配、console/SSH 接入和服务验证。
 

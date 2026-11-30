@@ -10,6 +10,13 @@ from emulation.adaptation import adapt, health, observe
 
 
 class AdaptationTests(unittest.TestCase):
+    def test_failed_listener_command_cannot_pass_from_partial_output(self):
+        self.guest.execute.return_value = {'exit_code': 1, 'output':
+            'tcp 0 0 0.0.0.0:80 0.0.0.0:* LISTEN\n'}
+        result = health(self.guest, [], [80])
+        self.assertFalse(result['ok'])
+        self.assertIn('TCP listener inspection failed', result['failures'])
+
     def test_transient_request_failure_retries_without_replaying_guest_command(self):
         requester = MagicMock(side_effect=[RuntimeError("Request timed out"), {"action": "need_user", "reason": "fixture"}])
         result = adapt(self.guest, self.config, self.report, lambda: None, MagicMock(), requester)

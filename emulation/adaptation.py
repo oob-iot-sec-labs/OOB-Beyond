@@ -51,6 +51,8 @@ def health(guest, processes, ports):
             failures.append("Missing process: " + process)
     if ports:
         result = guest.execute("netstat -lnt", timeout=10)
+        if result["exit_code"]:
+            failures.append("TCP listener inspection failed")
         observations["listeners"] = {**result, "output": result["output"][-6000:]}
         listeners = set()
         for line in result["output"].splitlines():

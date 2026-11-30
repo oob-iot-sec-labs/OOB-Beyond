@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 
 from agent.states import FirmwareAuditState
-from tools.extraction import extract_firmware
+from firmware_analysis.extraction import extract_firmware
 from agent.agents.recovery import recover
 
 

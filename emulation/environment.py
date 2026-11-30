@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 
+from firmware_analysis.inspection import inspect_input
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / "emulation/local"
@@ -55,18 +57,6 @@ def backend(requirements):
     return {"executable": "qemu-system-mips" if requirements["endianness"] == "big" else "qemu-system-mipsel",
             "machine": "malta", "memory": "256M", "nic": "pcnet",
             "append": "rootwait root=/dev/sda console=ttyS0"}
-
-
-def inspect_input(path):
-    with path.open("rb") as stream:
-        header = stream.read(64)
-    result = {"format": "opaque", "size": path.stat().st_size}
-    if header[:4] == b"\x7fELF" and len(header) >= 20 and header[4] in (1, 2) and header[5] in (1, 2):
-        endian = "little" if header[5] == 1 else "big"
-        machine = int.from_bytes(header[18:20], endian)
-        result.update(format="elf", bits=32 if header[4] == 1 else 64, endianness=endian,
-                      architecture={8: "mips", 40: "arm", 183: "aarch64", 3: "x86", 62: "x86_64"}.get(machine, "unknown"))
-    return result
 
 
 def check_observation(observation, requirements):
@@ -162,6 +152,6 @@ def resolve(source, adapter=None, local=LOCAL):
         plan.update(state="PREPARED", environment_id=environment["id"], reuse="local",
                     next_steps=["Local environment validated; ready to start a session."], profile=profile)
         if profile["adaptation_required"]:
-            plan["next_steps"].append("Bootstrap mounts firmware only. Use --adapt with a goal and acceptance checks, or debug the retained session manually.")
+            plan["next_steps"].append("Service adaptation may be needed; independent process/port/HTTP checks determine readiness. Use --adapt for model-assisted repair, or debug the retained session manually.")
         return plan
     return plan

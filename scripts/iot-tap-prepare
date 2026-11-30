@@ -1,0 +1,151 @@
+#!/usr/bin/python3 -I
+"""Prepare the one TAP interface permitted by the IoT chat sudo rule.
+
+This file is intended to be installed root-owned at /usr/local/sbin.  It takes
+no arguments and deliberately does not invoke sudo itself.
+"""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+CONFIG = Path('/etc/iot-agent/tap.json')
+IP = '/usr/sbin/ip'
+SCRIPT_PATH = Path(__file__)
+IFACE_RE = re.compile(r'^[A-Za-z0-9_-]{1,15}$')
+MAX_CONFIG_BYTES = 4096
+
+
+def fail(message):
+    print(json.dumps({'ok': False, 'error': message}, ensure_ascii=False))
+    return 1
+
+
+def secure_file(path):
+    try:
+        if path.is_symlink():
+            raise ValueError('configuration may not be a symlink')
+        current = path.parent
+        while True:
+            if current.is_symlink():
+                raise ValueError('configuration path may not contain symlink directories')
+            parent = current.stat()
+            if parent.st_uid != 0 or parent.st_mode & 0o022:
+                raise ValueError('configuration path must be root-owned and non-writable')
+            if current == current.parent:
+                break
+            current = current.parent
+        st = path.stat()
+    except OSError as exc:
+        raise ValueError(f'cannot read configuration: {exc.strerror}') from None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise ValueError('configuration must be a root-owned non-writable regular file')
+
+
+def load_config():
+    secure_file(CONFIG)
+    try:
+        raw = CONFIG.read_bytes()
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError('configuration is too large')
+        data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise ValueError('configuration is not valid UTF-8 JSON') from None
+    if not isinstance(data, dict) or set(data) != {'user', 'interface', 'address'}:
+        raise ValueError('configuration must contain only user, interface and address')
+    user, iface, address = data['user'], data['interface'], data['address']
+    if not isinstance(user, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user):
+        raise ValueError('invalid user')
+    if not isinstance(iface, str) or not IFACE_RE.fullmatch(iface):
+        raise ValueError('invalid interface')
+    try:
+        ip = ipaddress.ip_interface(address)
+    except ValueError:
+        raise ValueError('invalid address') from None
+    if ip.version != 4 or ip.ip.is_loopback or ip.ip.is_unspecified:
+        raise ValueError('address must be a usable IPv4 interface address')
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        raise ValueError('configured user does not exist') from None
+    if account.pw_uid == 0:
+        raise ValueError('configured user cannot be root')
+    return user, iface, str(ip)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate configuration key')
+        result[key] = value
+    return result
+
+
+def secure_script():
+    try:
+        current = SCRIPT_PATH.parent
+        while True:
+            if current.is_symlink():
+                raise ValueError('helper path may not contain symlink directories')
+            parent = current.stat()
+            if parent.st_uid != 0 or parent.st_mode & 0o022:
+                raise ValueError('helper path must be root-owned and non-writable')
+            if current == current.parent:
+                break
+            current = current.parent
+        st = SCRIPT_PATH.stat()
+    except OSError:
+        raise ValueError('helper path cannot be inspected') from None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise ValueError('helper must be a root-owned non-writable regular file')
+
+
+def run(*args):
+    return subprocess.run([IP, *args], check=False, capture_output=True, text=True,
+                          timeout=10)
+
+
+def main():
+    if os.geteuid() != 0:
+        return fail('must run as root via a narrowly scoped sudo rule')
+    if len(sys.argv) != 1:
+        return fail('arguments are not accepted')
+    try:
+        secure_script()
+        user, iface, address = load_config()
+        uid = str(pwd.getpwnam(user).pw_uid)
+        link = run('link', 'show', 'dev', iface)
+        created = link.returncode != 0
+        existing = run('tuntap', 'show', 'dev', iface) if not created else None
+        if not created:
+            output = existing.stdout.lower()
+            if not re.search(r'(?:^|\s)tap(?:\s|$)', output):
+                raise ValueError('existing interface is not a TAP device')
+            owner = r'(?:' + re.escape(user.lower()) + r'|' + re.escape(uid) + r')'
+            if not re.search(r'(?:^|\s)user\s+' + owner + r'(?:\s|$)', output):
+                raise ValueError('existing TAP interface has a different owner')
+        if created:
+            result = run('tuntap', 'add', 'dev', iface, 'mode', 'tap', 'user', user)
+            if result.returncode:
+                raise ValueError('unable to create TAP interface')
+        result = run('addr', 'replace', address, 'dev', iface)
+        if result.returncode:
+            raise ValueError('unable to set TAP address')
+        result = run('link', 'set', 'dev', iface, 'up')
+        if result.returncode:
+            raise ValueError('unable to enable TAP interface')
+        print(json.dumps({'ok': True, 'created': created, 'user': user,
+                          'interface': iface, 'address': address}, ensure_ascii=False))
+        return 0
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return fail(str(exc))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

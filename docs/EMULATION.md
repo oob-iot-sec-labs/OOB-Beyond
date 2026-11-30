@@ -1,5 +1,100 @@
 # 固件仿真实例：HG532
 
+## 独立动态验证
+
+入口：`venv/bin/python main.py dynamic 本地任务.json`。此流程独立于静态审计，复用仿真会话并串行执行用户提供的用例，不调用模型生成载荷。仿真任务自身的 `adapt: true` 仍会按原流程调用模型。
+
+### 外部客户端触发
+
+异常定位：prepare 运行异常保存在本次目录的 `report.json`。verify 的 `errors` 按 `verification`、`marker_cleanup`、`session_cleanup` 区分失败位置；`verification_state` 保留标记观察结果，总体 `state: FAILED` 表示存在取证或清理问题。等待期间 stderr 显示会话 ID、状态变化和证据目录，stdout 保留 JSON 输出。运行描述校验失败在执行 Guest 命令前退出。报告写入失败、进程强制终止和并发验证的恢复仍需后续完善。
+
+如果请求或载荷由用户本地 Python 程序生成，使用两阶段外部标记流程。工具不会生成或发送请求，LLM 也不参与请求和结果判定。
+
+先准备会话和唯一标记：
+
+```bash
+venv/bin/python main.py dynamic prepare external-marker.json --output external-run.json
+```
+
+复用已有 READY 会话时可以直接使用参数，不必创建任务 JSON：
+
+```bash
+venv/bin/python main.py dynamic prepare --session-id emu-123456789abc \
+  --base-url http://127.0.0.1:18080 --output external-run.json
+```
+
+JSON 形式用于需要保存完整协议或由其他工具生成任务的场景。
+
+新建会话也可以直接使用仿真参数：
+
+```bash
+venv/bin/python main.py dynamic prepare \
+  --firmware firmware/example.bin --service /bin/httpd \
+  --network local --expect-port 80 \
+  --base-url http://127.0.0.1:18080 --output external-run.json
+```
+
+需要模型适配时添加 `--adapt --goal '启动并保持目标服务运行'`；缺少基础环境时显式添加 `--build-environment`。这些参数由工具转换为内部 `EmulationTask`，两阶段之间仍自动保存 `external-run.json`。
+
+命令输出的 `token`、`marker`、`session_id` 和实际 `run_file` 路径由本地 Python 请求使用。相对的 `--output` 文件名会自动放入本次动态报告子目录。请求发送完成后使用输出中的 `run_file` 路径执行：
+
+```bash
+venv/bin/python main.py dynamic verify external-run.json
+```
+
+`prepare` 只等待 READY、确认标记不存在并保存运行描述；`verify` 通过独立 Guest 通道校验标记内容、清理标记并生成报告。`VERIFIED` 仅表示标记内容与本次 token 完全匹配。请求应在两个命令之间由用户自行发送。
+
+先复制 [HTTP 观察示例](../examples/dynamic-http.json) 到本地，填写真实 `session_id` 和 `base_url`。local 地址通常为 `http://127.0.0.1:18080`，TAP 则填写 guest 地址，例如 `http://192.168.100.2`。两者由用户按实际服务与网络配置指定，工具不猜测目标地址。HTTP 观察成功不代表漏洞验证成功。
+
+也可以删除 `session_id`，改为提供 `emulation` 对象，内容与下节的 EmulationTask 相同。工具会先启动仿真，等待 READY 后执行用例；默认等待上限 `ready_timeout: 600` 秒，从前台准备完成后开始计算。新 worker 的 WAITING_ADAPTATION/DEGRADED 若带有非空独立验收条件，会继续等到 READY 或超时；旧 worker 或没有验收条件时返回未执行及原因，不强行发请求。自动创建的会话默认在任务结束时停止，设置 `stop_created_session: false` 可保留；用户提供的已有会话不会被自动停止。
+
+### 用例协议 v1
+
+- 顶层：`schema_version: 1`、`session_id` 或 `emulation` 二选一、`base_url`、`cases`。
+- 每条用例：唯一 `id`、`title`、`kind`、`requests`，可提供 `prerequisites` 和静态证据引用 `evidence_refs`。
+- 每步请求：`method`、以 `/` 开头的 `path`、可选 `headers`、字符串 `body`、`expected_status`。请求体为 UTF-8；不同用例的 Cookie 相互隔离，同一用例中的顺序请求共享 Cookie。
+- 前置请求必须指定 `expected_status`，不匹配时记为 NOT_APPLICABLE。可用于确认接口存在或使用已知凭据登录。当前不支持从响应动态提取 CSRF/token、二进制请求体或非 HTTP 协议。
+- 不跟随重定向，不使用宿主代理环境变量；HTTPS 默认校验证书，可显式设置 `verify_tls: false`。此选项不提供旧 TLS 协议兼容。单次请求 socket 超时默认 10 秒，可通过 `request_timeout` 设置为 1–30 秒；响应体最多保存 64 KiB，截断明确标记。
+
+### 命令执行标记验证
+
+用户提供的用例使用 `kind: "command_marker"`，测试请求必须包含 `{{token}}` 和 `{{marker}}` 两个占位符。工具分别替换为本次随机标识和服务视角下的 `/tmp/oob-check-随机值`。用户需将它们放到真实请求对应的参数或载荷中，使请求触发的命令把 token 写入 marker；工具不会自动拼接目标漏洞载荷，也不会代为创建标记文件。占位符替换不自动执行 URL/JSON 编码，需按协议准备合法请求模板。
+
+工具通过独立 guest exec 通道先确认文件不存在，请求后核对文件内容，再删除标记。`marker_root` 默认 `/firmware/tmp`，适用于固件服务运行在 `/firmware` chroot；服务直接运行在基础系统时设为 `/tmp`。这两个观察目录为第一版支持范围。验证立即执行，暂不自动轮询延迟执行的载荷。
+
+结果含义：VERIFIED 表示该用例的唯一标记验证成立；NOT_REPRODUCED 表示未出现匹配标记，不等于不存在漏洞；OBSERVED 表示 HTTP 观察完成；NOT_APPLICABLE 表示前置条件不匹配；EXECUTION_FAILED/INSUFFICIENT_EVIDENCE 表示执行或取证失败；NOT_EXECUTED 表示未执行。请求超时仍可能产生标记，独立取证成功可保留 VERIFIED。
+
+用例应仅使用可清理的操作。当前自动清理仅覆盖标记文件，不恢复任意配置或其他副作用；不支持崩溃快照恢复。执行/取证失败、标记清理失败或会话丢失 READY 时停止剩余批次，不能直接在被污染的环境继续测试。请勿同时对同一会话启动多个动态任务。当前没有 syscall 跟踪、崩溃归因、自动生成载荷或自动提取认证令牌。
+
+报告保存在 `reports/dynamic/动态验证报告_时间-编号/`，包括 `report.json`、`report.md` 和每条用例证据。仿真失败也生成报告并注明用例未执行。目录仅限本地，证据可能包含请求中的认证信息、Cookie 和厂商响应，不复制到 transfer。静态报告与此报告当前独立，可通过 `evidence_refs` 关联；动态模块不会自动改写静态结论。
+
+## 审计流程中的可选仿真
+
+独立的 `main.py emulate` 命令仍可使用。完整审计也可通过 `--emulation-task` 显式提交结构化仿真任务；默认只执行静态审计。将以下内容保存为本地 `emulation-task.json`，替换固件路径与验收目标：
+
+```json
+{
+  "firmware": "firmware/example.bin",
+  "network": "local",
+  "adapt": true,
+  "goal": "启动并保持 httpd 网络服务运行，保留管理网络",
+  "expect_processes": ["httpd"],
+  "expect_ports": [80],
+  "http_guest_port": 80,
+  "timeout": 1800
+}
+```
+
+```bash
+venv/bin/python main.py --firmware firmware/example.bin --emulation-task emulation-task.json
+```
+
+任务中的固件路径相对项目目录解析。静态审计成功后才启动仿真；仿真启动失败仍生成静态审计报告。报告中的 `emulation_result` 是生成时的会话快照，通常为 STARTING，不表示服务已就绪。使用 `emulate status 会话ID` 跟踪，`emulate stop 会话ID` 清理；后台会话不会因审计报告生成而停止。仿真失败与静态审计结论分别记录。
+
+local 宿主端口默认是 18080、18443、12222，可通过任务字段 `http_port`、`https_port`、`ssh_port` 指定。TAP 使用 `"network": "tap", "tap_ifname": "oobtap0"`，不生成端口转发。缺少基础环境时，可显式设置 `"build_environment": true` 允许按需构建。
+
+此入口尚不自动推断服务或执行动态漏洞验证；未来自然语言总控将调用相同的结构化协议。
+
 本文介绍如何使用 OOB Beyond（无界）启动独立固件仿真、让模型进行适配、接入虚拟机并验证服务。示例目标为 HG532 的 mic/upnp 服务，不涉及漏洞利用。不同固件版本可能有不同依赖，示例不保证所有 HG532 镜像均可运行。
 
 工具负责解包、生成数据盘、复用或按需构建基础环境、启动 QEMU，并通过 guest 串口让模型执行有预算限制的调整。真实固件、设备适配、镜像和运行记录由用户本地保存，不随源码提供。
@@ -89,11 +184,17 @@ venv/bin/python main.py emulate status emu-实际编号
 | STARTING / BOOTING / INITIALIZING | 正在启动虚拟机、挂载固件并初始化控制通道 |
 | ADAPTING | 模型正在操作，查看动作与模型调用记录 |
 | READY | 配置的服务检查通过，结合 access_mode 选择接入方式 |
-| WAITING_ADAPTATION | 服务适配未完成，查看 adaptation.reason 并使用 console/exec 排查 |
+| WAITING_ADAPTATION | 尚未通过独立服务验收，或正在累计稳定观察窗口；查看 readiness.reason，不一定需要模型适配 |
 | DEGRADED | 后续服务健康检查失败；有剩余预算时可能继续适配 |
 | FAILED | 基础设施或控制通道失败，查看状态错误和日志 |
 | STOPPED / EXPIRED | 已停止或到期，不再接受终端接入 |
 | ORPHANED | worker 状态异常，先检查残留进程，不要盲目删除运行文件 |
+
+`--expect-process`、`--expect-port` 和 `--observe-seconds` 无需配合 `--adapt`。服务验收由代码周期执行：配置的进程、TCP 监听及适配配置中的 HTTP 探测都须通过，并连续保持观察窗口（默认 60 秒，允许 5–120 秒）。每轮检查间隔约 10 秒，实际转态可能稍晚于窗口；检查是离散采样，无法证明采样之间从未短暂中断。
+
+没有任何进程、端口或 HTTP 条件时不会 READY，启动脚本返回 0 和模型宣称成功都不能替代验收。`adaptation_required` 仅提示可能需要适配，不再阻止独立验收。等待、READY 和 DEGRADED 中均继续检查；失败重置观察窗口，恢复后可自动重新 READY。HTTP 失败会重新探测，成功只表示收到 HTTP 响应（包括 307、401、500 等），不代表业务正确或漏洞存在。
+
+`status` 返回 `readiness` 中的条件、失败原因和已观察秒数；`readiness.jsonl` 保存每轮证据，`http.json` 保存最近 HTTP 探测。启用 adapt 后，模型适配成功仍需通过独立验收；适配自身观察窗口和最终服务验收窗口可能分别耗时。老 worker 不会热更新，使用新代码需启动新仿真会话。
 
 查看模型调用、执行动作以及最终结果：
 

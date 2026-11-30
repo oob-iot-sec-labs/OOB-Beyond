@@ -15,6 +15,28 @@ RUNTIME = backend({"architecture": "mips", "bits": 32, "endianness": "big", "abi
 
 
 class SessionTests(unittest.TestCase):
+    def test_acceptance_validation_also_applies_without_adapt(self):
+        with patch.object(session.os, 'geteuid', return_value=1000), \
+             patch.object(session, 'start') as start:
+            for flags in (['--expect-port', '0'], ['--expect-process', 'bad/name'],
+                          ['--observe-seconds', '0']):
+                with self.subTest(flags=flags):
+                    self.assertNotEqual(session.main(['fixture.bin', *flags]), 0)
+            start.assert_not_called()
+
+    def test_chat_ownership_is_saved_before_worker_launch_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            reports = Path(temporary)
+            with patch.object(session, 'REPORTS', reports), \
+                 patch.object(session, 'prepare', return_value={'limitations': []}), \
+                 patch.dict(session.os.environ, {'IOT_CHAT_OWNER': 'chat-test'}), \
+                 patch.object(session.subprocess, 'Popen', side_effect=OSError('launch failed')):
+                with self.assertRaisesRegex(OSError, 'launch failed'):
+                    session.start(Namespace(firmware=Path('fixture.bin')))
+            configs = list(reports.glob('emu-*/config.json'))
+            self.assertEqual(len(configs), 1)
+            self.assertEqual(json.loads(configs[0].read_text())['chat_owner'], 'chat-test')
+
     def test_resume_requires_supported_worker_and_queues_existing_session(self):
         with tempfile.TemporaryDirectory() as temporary:
             reports = Path(temporary)

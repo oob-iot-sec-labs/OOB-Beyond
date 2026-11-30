@@ -58,6 +58,7 @@ class StaticEvidence(StrictModel):
     sink_address: str
     callers: List[str] = Field(default_factory=list)
     call_sites: List[str] = Field(default_factory=list)
+    call_paths: List[List[str]] = Field(default_factory=list)
     input_sources: List[str] = Field(default_factory=list)
     evidence_source: Literal["ghidra"] = "ghidra"
     arguments: List[ArgumentEvidence] = Field(default_factory=list)
@@ -69,6 +70,63 @@ class AgentDecision(StrictModel):
     decision: str
     rationale: str
     confidence: float = Field(ge=0, le=1)
+
+
+class EmulationTask(StrictModel):
+    firmware: str
+    service: Optional[str] = None
+    goal: str = ""
+    network: Literal["local", "tap"] = "local"
+    tap_ifname: str = "oobtap0"
+    rootfs: Optional[str] = None
+    http_guest_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    expect_processes: List[str] = Field(default_factory=list)
+    expect_ports: List[int] = Field(default_factory=list)
+    adapt: bool = False
+    build_environment: bool = False
+    timeout: int = Field(default=1800, ge=60)
+    http_port: int = Field(default=18080, ge=1024, le=65535)
+    https_port: int = Field(default=18443, ge=1024, le=65535)
+    ssh_port: int = Field(default=12222, ge=1024, le=65535)
+
+
+class EmulationResult(StrictModel):
+    status: Literal[
+        "STARTING", "BOOTING", "INITIALIZING", "ADAPTING", "READY",
+        "WAITING_ADAPTATION", "DEGRADED", "FAILED", "STOPPED", "ORPHANED",
+        "NEEDS_ADAPTER", "NEEDS_ROOTFS", "NEEDS_SERVICE", "NEEDS_ENVIRONMENT",
+        "NEEDS_DEPENDENCIES", "UNSUPPORTED_BACKEND",
+        "PREPARED", "AMBIGUOUS_ADAPTER", "BUILD_FAILED", "STOPPING", "EXPIRED",
+    ]
+    source: Optional[str] = None
+    observed: dict = Field(default_factory=dict)
+    requirements: dict = Field(default_factory=dict)
+    rootfs: Optional[str] = None
+    vendor_disk: Optional[str] = None
+    candidates: List[str] = Field(default_factory=list)
+    diagnostics: List[str] = Field(default_factory=list)
+    session_id: Optional[str] = None
+    created: Optional[float] = None
+    updated: Optional[float] = None
+    evidence: Optional[str] = None
+    guest_ip: Optional[str] = None
+    ssh: Optional[str] = None
+    ssh_verified: Optional[bool] = None
+    access_mode: Optional[Literal["ssh", "console"]] = None
+    access_warning: Optional[str] = None
+    http: Optional[str] = None
+    http_status: Optional[int] = None
+    console: Optional[str] = None
+    stop: Optional[str] = None
+    resume_supported: Optional[bool] = None
+    resume_requested: bool = False
+    cleaned: Optional[bool] = None
+    adaptation_round: Optional[int] = Field(default=None, ge=0)
+    adaptation: Optional[dict] = None
+    readiness: Optional[dict] = None
+    limitations: List[str] = Field(default_factory=list)
+    error: Optional[str] = None
+    next_steps: List[str] = Field(default_factory=list)
 
 
 class FirmwareAuditState(StrictModel):
@@ -89,4 +147,6 @@ class FirmwareAuditState(StrictModel):
     logs: List[str] = Field(default_factory=list)
     agent_decisions: List[AgentDecision] = Field(default_factory=list)
     llm_diagnostics: List[str] = Field(default_factory=list)
+    emulation_task: Optional[EmulationTask] = None
+    emulation_result: Optional[EmulationResult] = None
 

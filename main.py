@@ -7,6 +7,18 @@ import re
 import uuid
 import sys
 
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "chat":
+    from orchestration.cli import main as chat_main
+    raise SystemExit(chat_main(sys.argv[2:]))
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "firmware":
+    from firmware_analysis.cli import main as firmware_main
+    raise SystemExit(firmware_main(sys.argv[2:]))
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "dynamic":
+    from agent.dynamic_cli import main as dynamic_main
+    raise SystemExit(dynamic_main(sys.argv[2:]))
+
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "emulate":
     from emulation.session import main as emulate_main
     raise SystemExit(emulate_main(sys.argv[2:]))
@@ -14,7 +26,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "emulate":
 from rich.console import Console
 
 from agent.graph import app
-from agent.states import FirmwareAuditState, FirmwareMeta
+from agent.states import EmulationTask, FirmwareAuditState, FirmwareMeta
 
 
 def _load_env_file() -> None:
@@ -22,7 +34,7 @@ def _load_env_file() -> None:
     load_env_file(Path(".env"))
 
 
-def run_audit(source: Path, console: Console, input_type: str = "auto") -> int:
+def run_audit(source: Path, console: Console, input_type: str = "auto", emulation_task: EmulationTask | None = None) -> int:
     if not source.exists():
         console.print(f"[red]路径不存在:[/red] {source}")
         return 1
@@ -38,6 +50,7 @@ def run_audit(source: Path, console: Console, input_type: str = "auto") -> int:
             firmware_path=str(source.resolve()), file_size=0, sha256="0" * 64
         ),
         report_path=str(report_path),
+        emulation_task=emulation_task,
     )
     final = initial
     for update in app.stream(initial, stream_mode="updates"):
@@ -92,9 +105,18 @@ def main() -> int:
     parser.add_argument("--version", action="version", version=version)
     parser.add_argument("--input", "--firmware", dest="source", type=Path, help="optional initial file or directory")
     parser.add_argument("--input-type", choices=["auto", "binary", "firmware", "directory"], default="auto", help="explicit type overrides auto detection; binary supports ELF, PE and thin Mach-O")
+    parser.add_argument("--emulation-task", type=Path, help="Optional EmulationTask JSON to launch after a successful static audit; requires --input")
     args = parser.parse_args()
+    emulation_task = None
+    if args.emulation_task:
+        if not args.source:
+            parser.error("--emulation-task requires --input or --firmware")
+        try:
+            emulation_task = EmulationTask.model_validate_json(args.emulation_task.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            parser.error(f"Invalid emulation task: {error}")
     console = Console()
-    return run_audit(args.source, console, args.input_type) if args.source else interactive(console, args.input_type)
+    return run_audit(args.source, console, args.input_type, emulation_task) if args.source else interactive(console, args.input_type)
 
 
 if __name__ == "__main__":

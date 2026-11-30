@@ -6,6 +6,8 @@ from ghidra.program.model.data import Array
 
 SINKS = ("strcpy", "strncpy", "sprintf", "snprintf", "system", "popen", "printf")
 INPUT_APIS = ("recv", "recvfrom", "read", "fgets", "gets", "getenv", "cgi", "nvram_get", "nvram_safe_get", "socket", "accept")
+CALLER_DEPTH = 4
+CALLER_PATH_LIMIT = 256
 
 
 def _name(function):
@@ -82,6 +84,39 @@ def _caller_records(function):
     return callers
 
 
+def _caller_paths(function, maximum=CALLER_DEPTH):
+    """Return bounded reverse call paths, preserving the call sites."""
+    manager = currentProgram.getFunctionManager()
+    paths = []
+    pending = [(function, [], [], {str(function.getEntryPoint())})]
+    seen = set()
+    while pending:
+        current, functions, sites, entries = pending.pop(0)
+        if len(functions) >= maximum:
+            continue
+        for record in _caller_records(current):
+            caller = manager.getFunctionContaining(
+                currentProgram.getAddressFactory().getAddress(record["call_site"])
+            )
+            caller_name = record["function"]
+            caller_entry = str(caller.getEntryPoint()) if caller else None
+            if caller_entry and caller_entry in entries:
+                continue
+            next_functions = [caller_name] + functions + [_name(current)] if not functions else [caller_name] + functions
+            next_sites = [record["call_site"]] + sites
+            key = (caller_name, tuple(next_functions), tuple(next_sites))
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append({"depth": len(next_functions) - 1, "functions": next_functions,
+                          "call_sites": next_sites})
+            if len(paths) >= CALLER_PATH_LIMIT:
+                return paths
+            if caller and caller_name != "<external>":
+                pending.append((caller, next_functions, next_sites, entries | {caller_entry}))
+    return paths
+
+
 def _input_sources(function_manager):
     sources = []
     iterator = function_manager.getFunctions(True)
@@ -144,6 +179,7 @@ def run():
                     "sink_address": str(function.getEntryPoint()),
                     "callers": [caller_record["function"]],
                     "call_sites": [caller_record["call_site"]],
+                    "call_paths": _caller_paths(function),
                     "input_sources": input_sources,
                     "arguments": arguments,
                     "analysis_gaps": gaps,

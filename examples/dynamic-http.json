@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "session_id": "emu-000000000000",
+  "base_url": "http://127.0.0.1:18080",
+  "cases": [
+    {
+      "id": "http-homepage",
+      "title": "观察服务首页响应（不确认漏洞）",
+      "kind": "http_observation",
+      "requests": [
+        {"method": "GET", "path": "/", "expected_status": [200, 301, 302, 307, 401, 403]}
+      ]
+    }
+  ]
+}

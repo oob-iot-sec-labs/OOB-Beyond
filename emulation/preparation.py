@@ -12,6 +12,8 @@ import struct
 import subprocess
 import tempfile
 
+from tools.progress import emit_progress
+
 from .environment import LOCAL, backend, digest, inspect_input, resolve
 
 
@@ -207,10 +209,11 @@ mkdir -p /firmware/var/run /firmware/var/log
 
 
 def prepare_firmware(source, rootfs=None, service=None, arguments=(), http_port=None, local=LOCAL, bootstrap=False):
-    from tools.extraction import extract_firmware, rootfs_candidates
+    from firmware_analysis.extraction import extract_firmware, rootfs_candidates
     source = Path(source).expanduser().resolve()
     if not source.is_file():
         raise ValueError("Provide a firmware file; use --rootfs PATH to reuse an extracted filesystem")
+    emit_progress("emulation.prepare", "正在核对固件与本地准备缓存")
     identity = digest(source)
     local.mkdir(parents=True, exist_ok=True)
     with (local / "preparation.lock").open("a") as registry_lock:
@@ -218,6 +221,7 @@ def prepare_firmware(source, rootfs=None, service=None, arguments=(), http_port=
         workspace = preparation_workspace(local, source, identity)
     workspace.mkdir(parents=True, exist_ok=True)
     with (workspace / "prepare.lock").open("a") as lock:
+        emit_progress("emulation.prepare", "等待固件准备锁", evidence=str(workspace))
         fcntl.flock(lock, fcntl.LOCK_EX)
         if rootfs:
             selected = Path(rootfs).expanduser().resolve()
@@ -229,11 +233,13 @@ def prepare_firmware(source, rootfs=None, service=None, arguments=(), http_port=
             if not marker.exists() or json.loads(marker.read_text()).get("version") != 2:
                 if extraction.exists():
                     shutil.rmtree(extraction)
+                emit_progress("firmware.extract", "正在解包固件", evidence=str(workspace))
                 results = extract_firmware(source, extraction)
                 write_json(workspace / "extraction-tools.json", [result.model_dump() for result in results])
                 if digest(source) != identity:
                     raise ValueError("Firmware changed during extraction; retry with a stable input")
                 if not rootfs_candidates(extraction):
+                    emit_progress("emulation.rootfs", "未找到根文件系统，需要人工提供", state="NEEDS_ROOTFS", evidence=str(workspace))
                     return {"state": "NEEDS_ROOTFS", "evidence": str(workspace),
                             "tool_errors": [{"tool": result.command[0], "error": result.error or result.stderr[-1000:]}
                                             for result in results if not result.ok], "next_steps": [
@@ -242,10 +248,13 @@ def prepare_firmware(source, rootfs=None, service=None, arguments=(), http_port=
                 write_json(marker, {"input_sha256": identity, "version": 2})
             candidates = rootfs_candidates(extraction)
             if len(candidates) != 1:
+                emit_progress("emulation.rootfs", "根文件系统候选不唯一，需要人工选择", state="NEEDS_ROOTFS", evidence=str(workspace))
                 return {"state": "NEEDS_ROOTFS", "candidates": list(map(str, candidates)), "next_steps": [
                     "Select one root filesystem with --rootfs PATH; no candidate was chosen implicitly."]}
             selected = candidates[0]
+        emit_progress("emulation.rootfs", "正在检查根文件系统、架构与动态链接器", evidence=str(workspace))
         analysis = inspect_rootfs(selected, service)
+        emit_progress("emulation.disk", "正在计算文件系统指纹并核对数据盘缓存", evidence=str(workspace))
         fingerprint, total, count = tree_identity(selected)
         disk = workspace / (asset_name(source, fingerprint) + ".ext2")
         for metadata in sorted(workspace.glob("*.json")):
@@ -258,11 +267,13 @@ def prepare_firmware(source, rootfs=None, service=None, arguments=(), http_port=
             disk = workspace / (asset_name(source, fingerprint) + "-" + fingerprint[12:] + ".ext2")
             metadata_path = disk.with_suffix(".json")
         if not disk.exists() or not metadata_path.exists() or json.loads(metadata_path.read_text()).get("sha256") != digest(disk):
+            emit_progress("emulation.disk", "正在创建固件数据盘", evidence=str(workspace))
             create_disk(selected, disk, total, count)
             if tree_identity(selected)[0] != fingerprint:
                 disk.unlink(missing_ok=True)
                 raise ValueError("Rootfs changed during disk creation; retry after stopping modifications")
             write_json(metadata_path, {"sha256": digest(disk), "rootfs_identity": fingerprint})
+        emit_progress("emulation.disk", "固件数据盘准备完成", evidence=str(workspace))
         result = {"state": "NEEDS_SERVICE", "source": str(source), "rootfs": str(selected), "vendor_disk": str(disk),
                   "evidence": str(workspace), **analysis, "limitations": [
                       "Extracted ownership/device nodes may differ from the original firmware; no host sudo was used.",

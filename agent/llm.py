@@ -2,8 +2,51 @@
 
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
+
+
+_usage_callback: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
+    "llm_usage_callback", default=None,
+)
+
+
+@contextmanager
+def capture_usage(callback: Callable[[dict[str, Any]], None]) -> Iterator[None]:
+    """Capture successful calls in this context without changing response APIs."""
+    token = _usage_callback.set(callback)
+    try:
+        yield
+    finally:
+        _usage_callback.reset(token)
+
+
+def _usage(response: Any) -> dict[str, Any]:
+    standard = getattr(response, "usage_metadata", None)
+    standard = standard if isinstance(standard, dict) else {}
+    metadata = getattr(response, "response_metadata", None)
+    raw = metadata.get("token_usage") if isinstance(metadata, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+
+    def count(*values: Any) -> int | None:
+        return next((value for value in values
+                     if isinstance(value, int) and not isinstance(value, bool)
+                     and value >= 0), None)
+
+    details = standard.get("input_token_details")
+    details = details if isinstance(details, dict) else {}
+    raw_details = raw.get("prompt_tokens_details")
+    raw_details = raw_details if isinstance(raw_details, dict) else {}
+    return {
+        "input_tokens": count(standard.get("input_tokens"), raw.get("prompt_tokens")),
+        "output_tokens": count(standard.get("output_tokens"), raw.get("completion_tokens")),
+        "total_tokens": count(standard.get("total_tokens"), raw.get("total_tokens")),
+        "cached_tokens": count(details.get("cache_read"), raw_details.get("cached_tokens")),
+        "raw_usage_metadata": standard if isinstance(getattr(response, "usage_metadata", None), dict) else None,
+        "raw_token_usage": raw if isinstance(metadata, dict) and isinstance(metadata.get("token_usage"), dict) else None,
+    }
 
 
 def load_env_file(path: Path) -> None:
@@ -42,6 +85,9 @@ def ask_llm(system_prompt: str, user_prompt: str, *, timeout: float | None = Non
         ])
     except Exception as exc:
         raise RuntimeError(f"LLM request failed: {exc}") from exc
+    callback = _usage_callback.get()
+    if callback is not None:
+        callback(_usage(response))
     return str(response.content)
 
 
