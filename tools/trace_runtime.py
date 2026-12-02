@@ -57,9 +57,13 @@ class GuestTrace:
         inner = f'''echo $$ > {directory}/pid
 exec strace -f -tt -s 128 -o {directory}/trace -p {pid}'''
         command = _STAT + f'''
+missing=''
 for tool in strace timeout base64 head awk grep tr; do
- command -v "$tool" >/dev/null 2>&1 || {{ printf '\\n{token}:STATE:NEEDS_DEPENDENCIES\\n'; exit 0; }}
+ command -v "$tool" >/dev/null 2>&1 || missing="${{missing}}${{missing:+,}}$tool"
 done
+if [ -n "$missing" ]; then
+ printf '\\n{token}:STATE:NEEDS_DEPENDENCIES:%s\\n' "$missing"
+else
 target=$(starttime {pid}) || exit 1
 {identity_check}
 umask 077
@@ -94,14 +98,19 @@ fi
 printf '\\n{token}:CONTROL_BEGIN\\n'
 head -c 4096 {directory}/control | base64
 printf '\\n{token}:CONTROL_END\\n'
+fi
 '''
         result = self.runtime.guest(session_id, command)
         output = result["output"]
-        state = self._value(output, token, "STATE") or "FAILED"
+        raw_state = self._value(output, token, "STATE") or "FAILED"
+        state = raw_state.split(":", 1)[0]
         if state not in ("STARTED", "FAILED", "NEEDS_DEPENDENCIES"):
             state = "FAILED"
         handle = {"id": ident, "pid": pid, "duration": duration, "status": state,
                   "limitations": list(LIMITATIONS), "startup": result}
+        if state == "NEEDS_DEPENDENCIES":
+            dependency = re.search(r"^" + re.escape(token + ":STATE:NEEDS_DEPENDENCIES:") + r"([^\r\n]*)", output, re.M)
+            handle["missing_dependencies"] = ((dependency.group(1) or "").split(",") if dependency else [])
         if state == "STARTED" and result["exit_code"] == 0:
             try:
                 handle.update(target_starttime=int(self._value(output, token, "TARGET")),

@@ -10,9 +10,11 @@
 
 OOB Beyond（无界）是由 [OOB IoT Sec Labs](https://oobsec.cn) 开发的交互式多 Agent IoT 固件安全审计框架，面向嵌入式系统、固件、文件系统和二进制安全研究。
 
-项目结合 LLM、LangGraph、Binwalk 和 Ghidra，完成固件导入、解包、攻击面发现、静态扫描和报告生成。当前交互入口接受路径与命令，LLM 用于候选目标选择和部分异常诊断；自然语言任务规划与 LLM 漏洞研判仍在开发中。
+项目结合 LLM、LangGraph、Binwalk 和 Ghidra，完成固件导入、解包、攻击面发现、静态扫描和报告生成。当前交互入口支持受限的自然语言任务规划、候选目标选择和部分异常诊断；LLM 不直接生成漏洞结论或任意工具命令。
 
-> 当前版本：`0.1.0-beta.2`，处于内测阶段。更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前版本：`0.1.0`，首个正式版本。更新内容与已知限制见 [CHANGELOG.md](CHANGELOG.md)。
+
+本正式版支持范围为自然语言交互、固件识别/解包、静态局部证据、仿真及外部唯一标记验证。HG532 的 chat/TAP 成功标记、local 无请求负例及 SIGTERM 所属任务清理已验证；`VERIFIED` 仅证明预置标记条件满足，不等于漏洞确认或 CVE 判定。trace/系统调用与崩溃取证为实验功能，真实 Guest 附加验收暂停，不纳入当前正式版承诺。
 
 ## 核心能力
 
@@ -34,12 +36,16 @@ OOB Beyond（无界）是由 [OOB IoT Sec Labs](https://oobsec.cn) 开发的交�
 
 ## 快速开始
 
+运行环境为 Linux 或 WSL2；仿真及任务清理依赖 Linux 接口，不支持原生 Windows 运行。代码使用 Python 3.10+ 语法，当前回归环境为 Python 3.14.4，其他版本尚未逐一验收。按所用模块准备外部工具，见下文“外部工具”及 [仿真依赖说明](docs/EMULATION.md)。
+
 安装 Python 依赖：
 
 ```bash
 python -m venv venv
 venv/bin/pip install -r requirements.txt
 ```
+
+复用已验证的 Linux / Python 3.14.4 依赖组合可执行 `venv/bin/pip install -r requirements.txt -c requirements-tested.txt`。该约束文件固定已测版本，不是带哈希的锁文件，也不代表其他平台或 Python 版本均已验收。
 
 复制模型配置模板：
 
@@ -53,13 +59,14 @@ cp .env.example .env
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_API_KEY=your-api-key
 IOT_AUDIT_MODEL=gpt-4.1-mini
-IOT_AUDIT_REASONING_EFFORT=medium
+# Optional; omit to use the provider's default reasoning policy.
+# IOT_AUDIT_REASONING_EFFORT=medium
 ```
 
 启动交互式工作台：
 
 ```bash
-venv/bin/python main.py
+venv/bin/python main.py chat
 ```
 
 也可以直接分析固件：
@@ -68,15 +75,15 @@ venv/bin/python main.py
 venv/bin/python main.py --firmware ./firmware.bin
 ```
 
-交互式输入支持：
+自然语言交互示例：
 
 ```text
-audit> ./firmware.bin
-audit> ./httpd
-audit> ./extracted-rootfs
-audit> scan
-audit> q
+iot> 只识别 firmware/example.bin 的格式和哈希
+iot> 查看当前上下文
+iot> /quit
 ```
+
+不带 `chat` 的 `main.py` 仍提供原有 `audit>` 路径式静态工作台。
 
 ## 输入类型
 
@@ -119,7 +126,7 @@ venv/bin/python main.py chat
 
 执行工具时实时显示阶段、等待时长和验收原因；约 10 秒无新事件会提示最近状态。聊天启动仿真后会有时限地跟踪 READY，超时交还输入且不自动停止仿真；具体等待边界和进度记录见 [交互说明](docs/INTERACTION.md)。
 
-`/context` 查看历史与摘要占用（默认 48000 字符）和最近模型用量。每次规划显示输入、输出及缓存 tokens；服务端缺失缓存统计时显示“未知”。固定规则与工具定义前置以帮助复用请求前缀，实际命中由模型服务决定。
+`/context` 查看历史与摘要占用（默认 48000 字符）和最近模型用量。默认每轮结束汇总输入、输出及缓存 tokens，`--verbose-usage` 显示逐次明细；缺失计数显示“未知”。固定规则与工具定义前置以帮助复用请求前缀，实际命中由模型服务决定。
 
 ## 阅读审计报告
 
@@ -139,7 +146,7 @@ python3 main.py firmware path/to/rootfs
 
 结果状态为 `INSPECTED`、`EXTRACTED`、`NEEDS_REVIEW` 或 `FAILED`。`EXTRACTED` 表示候选目录具有对应工具成功退出的证据，不保证文件完整、可启动或无漏洞；部分解包也会保留候选及工具输出，但标为 `NEEDS_REVIEW`。仅 `FAILED` 返回非零退出码，自动化调用还需检查状态及 `tool_results`。
 
-当前镜像头可能报告 `opaque`；架构观察主要针对 ELF，文件系统头提示仅覆盖 SquashFS，未实现完整镜像分区/ABI 清单或通用加密识别。Python API 提供显式 `FirmwareTransform` 扩展接口，尚无内置加解密实现，不自动加载插件。
+当前镜像头可能报告 `opaque`；已有有界 MBR、SquashFS/uImage/gzip/xz 候选扫描及目录 ELF 架构/ABI 清单。结构候选不代表完整镜像还原，GPT/扩展分区、厂商布局和通用加密识别尚未实现。Python API 提供显式 `FirmwareTransform` 扩展接口，尚无内置加解密实现，不自动加载插件。
 
 ## 独立固件仿真
 
@@ -173,7 +180,7 @@ venv/bin/python main.py emulate firmware/example.bin --adapt --goal "启动并�
 
 模型只能通过 guest 控制通道执行命令；启动与后续恢复共用轮数/时间预算。进程和端口需通过持续观察才会报告 `READY`；未解决的问题保留为 `WAITING_ADAPTATION`，运行后退化显示 `DEGRADED`，可通过 SSH/console 或 `exec` 接管。SSH 失败时通过串口检查网络，恢复丢失的预定 eth0 管理地址并复测；仍失败则报告 `access_mode: console`、错误和接入命令，不单独阻止服务进入 READY。每 30 秒重新检查管理接入；`access.json` 保留最近检查的诊断信息。查看会话目录的 `llm-events.jsonl`、`adaptation.jsonl` 和 `health.jsonl` 可核对调用与验证结果。适配草案仅保留本地，未经全新会话重放验证，不自动注册为成功适配。
 
-当前自动构建配方支持 MIPS32 大端 Malta，不保证所有固件都能运行。专有硬件依赖仍可能需要人工参与；统一自然语言交互界面尚未接入。默认会话时限 1800 秒，详见 [架构文档](docs/ARCHITECTURE.md#managed-sessions-and-user-access)。
+当前自动构建配方支持 MIPS32 大端 Malta，不保证所有固件都能运行。专有硬件依赖仍可能需要人工参与；可通过 chat 编排仿真并查询结果。默认会话时限 1800 秒，详见 [架构文档](docs/ARCHITECTURE.md#managed-sessions-and-user-access)。
 
 临时模型请求错误在总预算内最多连续尝试三次。失败后可用 `venv/bin/python main.py emulate resume 会话ID` 在同一虚拟机继续适配，保留历史并重新授予适配预算，不延长会话寿命；仅新版 worker 的等待/退化会话支持。管理接入历史保存在 `access-events.jsonl`。
 

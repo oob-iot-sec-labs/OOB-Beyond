@@ -19,7 +19,7 @@ class Runtime:
                                 token + ":EXIT:" + self.code))
         elif "mkdir /tmp/" in command:
             if self.mode == "missing":
-                output = token + ":STATE:NEEDS_DEPENDENCIES\n"
+                output = token + ":STATE:NEEDS_DEPENDENCIES:strace,timeout\n"
             elif self.mode == "echo":
                 output = "printf '" + token + ":STATE:STARTED'\n"
             else:
@@ -49,7 +49,9 @@ class TraceRuntimeTests(unittest.TestCase):
         self.assertTrue(collector.stop("emu-test", handle)["stopped"])
 
     def test_dependencies_and_echo_not_evidence(self):
-        self.assertEqual(GuestTrace(Runtime("missing")).start("s", 123)["status"], "NEEDS_DEPENDENCIES")
+        result = GuestTrace(Runtime("missing")).start("s", 123)
+        self.assertEqual(result["status"], "NEEDS_DEPENDENCIES")
+        self.assertEqual(result["missing_dependencies"], ["strace", "timeout"])
         self.assertEqual(GuestTrace(Runtime("echo")).start("s", 123)["status"], "FAILED")
 
     def test_validation_before_guest_execution(self):

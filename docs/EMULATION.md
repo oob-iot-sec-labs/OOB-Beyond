@@ -39,7 +39,7 @@ venv/bin/python main.py dynamic prepare \
 命令输出的 `token`、`marker`、`session_id` 和实际 `run_file` 路径由本地 Python 请求使用。相对的 `--output` 文件名会自动放入本次动态报告子目录。请求发送完成后使用输出中的 `run_file` 路径执行：
 
 ```bash
-venv/bin/python main.py dynamic verify external-run.json
+venv/bin/python main.py dynamic verify 'reports/dynamic/本次报告目录/external-run.json'
 ```
 
 `prepare` 只等待 READY、确认标记不存在并保存运行描述；`verify` 通过独立 Guest 通道校验标记内容、清理标记并生成报告。`VERIFIED` 仅表示标记内容与本次 token 完全匹配。请求应在两个命令之间由用户自行发送。
@@ -101,7 +101,7 @@ local 宿主端口默认是 18080、18443、12222，可通过任务字段 `http_
 
 ## 1. 准备环境
 
-在 Linux 或 WSL2 的项目根目录执行命令。先按 [README](../README.md#快速开始) 安装 Python 依赖并配置 `.env`；已有配置无需覆盖。仿真复用 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`IOT_AUDIT_MODEL`、`IOT_AUDIT_REASONING_EFFORT`，默认推理强度为 medium。模型需要能访问配置的服务地址。
+在 Linux 或 WSL2 的项目根目录执行命令。先按 [README](../README.md#快速开始) 安装 Python 依赖并配置 `.env`；已有配置无需覆盖。仿真复用 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和 `IOT_AUDIT_MODEL`。`IOT_AUDIT_REASONING_EFFORT` 可选；未设置时使用服务端默认推理策略，设置后才显式传递。模型需要能访问配置的服务地址。
 
 Ubuntu 的基本运行依赖可由用户安装：
 

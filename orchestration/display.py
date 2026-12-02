@@ -45,12 +45,52 @@ LABELS = {
 
 
 class Presenter:
-    def __init__(self, json_mode=False):
+    def __init__(self, json_mode=False, verbose_usage=False):
         self.json_mode = json_mode
+        self.verbose_usage = verbose_usage
         self.last_result = None
+        self._usage_batches = []
+        self._turn_active = False
+        self._initial_usage = None
+
+    def begin_turn(self, previous_usage=None):
+        self.last_result = None
+        self._usage_batches = []
+        self._initial_usage = previous_usage
+        self._turn_active = True
+
+    def end_turn(self, last_usage=None):
+        if not self._turn_active:
+            return
+        self._turn_active = False
+        # Planning can fail after the provider reports usage, before the normal
+        # usage event. Recover that batch without counting an earlier turn twice.
+        if not self.json_mode and last_usage is not self._initial_usage:
+            self.usage(last_usage)
+        if not self.json_mode and self._usage_batches:
+            entries = [row for batch in self._usage_batches for row in batch]
+            def total(key):
+                values = [row.get(key) for row in entries]
+                if any(value is None for value in values):
+                    return '未知'
+                return f'{sum(values):,}'
+            self.blank()
+            print_text(f'本轮用量：输入 {total("input_tokens")} / 输出 {total("output_tokens")} tokens；'
+                       f'缓存读取 {total("cached_tokens")} tokens')
+        self._usage_batches = []
+        self._initial_usage = None
 
     def emit(self, value):
         print_text(json_text(value))
+
+    def blank(self):
+        """Separate human-readable interaction blocks.
+
+        JSON Lines consumers must receive one JSON object per line, so this is
+        intentionally a no-op in machine-readable mode.
+        """
+        if not self.json_mode:
+            print_text('')
 
     def info(self, message):
         self.emit({'type': 'info', 'message': message}) if self.json_mode else print_text(message)
@@ -64,6 +104,13 @@ class Presenter:
         if self.json_mode:
             self.emit({'type': 'usage', 'usage': entries})
             return
+        if any(entries is batch for batch in self._usage_batches):
+            return
+        self._usage_batches.append(entries)
+        if self.verbose_usage:
+            self._usage_details(entries)
+
+    def _usage_details(self, entries):
         for row in entries:
             def value(key):
                 return '未知' if row.get(key) is None else str(row[key])
@@ -80,7 +127,8 @@ class Presenter:
         print_text('此预算不含系统提示词、工具定义及当前消息，不等于模型 token 上限。')
         if stats['compaction_pending']:
             print_text('历史已超预算，下次模型请求前将压缩。')
-        self.usage(stats['last_usage'])
+        # Explicit inspection of historical usage must not enter this turn's totals.
+        self._usage_details(stats['last_usage'])
 
     def plan(self, plan, step=None, preview=False):
         data = plan.model_dump() if hasattr(plan, 'model_dump') else plan
@@ -92,9 +140,10 @@ class Presenter:
             if preview:
                 print_text(data.get('clarification') or data['explanation'])
             return
+        self.blank()
         title = OPERATIONS.get((action['kind'], action.get('operation')), action['kind'])
         prefix = '计划（尚未执行）' if preview else f'第 {step} 步' if step else '计划'
-        print_text(f'\n{prefix}：{title}')
+        print_text(f'{prefix}：{title}')
         print_text(data['explanation'])
         # All supplied action parameters remain reviewable, especially in manual mode.
         def fields(values):
@@ -120,6 +169,7 @@ class Presenter:
         if self.json_mode:
             self.emit({'type': 'result', 'result': result})
             return
+        self.blank()
         print_text(f'结果：{STATES.get(result.get("state"), result.get("state", "状态未知"))}')
         if result.get('verification_state'):
             state = result['verification_state']
@@ -167,6 +217,7 @@ class Presenter:
                 elapsed = value.get('elapsed_seconds', 0)
                 session = f' [{value["session_id"]}]' if value.get('session_id') else ''
                 prefix = '仍在等待，最近状态：' if value.get('heartbeat') else ''
+                self.blank()
                 print_text(f'[进度]{session} {prefix}{value["message"]}（已等待 {elapsed:.0f} 秒）')
                 readiness = value.get('readiness') or {}
                 reason = readiness.get('reason')
@@ -191,6 +242,7 @@ class Presenter:
             self.result(nested)
         text = value.get('answer') or value.get('message')
         if text:
-            print_text('\n' + text)
+            self.blank()
+            print_text(text)
         elif not nested:
             self.result(value)

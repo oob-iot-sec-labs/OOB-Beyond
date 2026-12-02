@@ -96,16 +96,28 @@ class DynamicAnalysisAgent:
                 if not session_id:
                     raise RuntimeError(launch.error or launch.status)
             self._wait_ready(session_id, task.ready_timeout)
+            status = self.emulation.status(session_id)
+            base_url = task.base_url or status.http
+            if not base_url:
+                raise RuntimeError("READY session did not provide an HTTP address; specify base_url explicitly")
+            # Reuse the same origin validation as the task contract after
+            # deriving it from the deterministic emulation result.
+            from urllib.parse import urlsplit
+            parsed = urlsplit(base_url)
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username or parsed.password or parsed.query
+                    or parsed.fragment or parsed.path not in {"", "/"}):
+                raise RuntimeError("Derived HTTP address is not a valid HTTP(S) origin")
             token = "oob-check-" + uuid.uuid4().hex
             marker = "/tmp/" + token
             observed = task.marker_root + "/" + token
             quoted = shlex.quote(observed)
             before = self.runtime.guest(session_id, f"test ! -e {quoted} && test ! -L {quoted}")
-            if before["exit_code"] != 0:
+            if not self._marker_matches(before):
                 raise RuntimeError("Marker absence could not be established")
             descriptor = {
                 "schema_version": 1, "state": "PREPARED", "session_id": session_id,
-                "base_url": task.base_url, "case_id": task.case_id, "title": task.title,
+                "base_url": base_url, "case_id": task.case_id, "title": task.title,
                 "token": token, "marker": marker, "observed_path": observed,
                 "marker_root": task.marker_root, "owned_session": owned,
                 "stop_created_session": task.stop_created_session,
@@ -162,10 +174,9 @@ class DynamicAnalysisAgent:
         result = dict(descriptor, state="INSUFFICIENT_EVIDENCE", errors=[])
         try:
             verification = self.runtime.guest(
-                session_id, f"test -f {quoted} && test ! -L {quoted} && "
-                f"test \"$(cat {quoted})\" = {shlex.quote(token)}")
+                session_id, self._marker_command(observed, token))
             result["verification"] = verification
-            result["state"] = "VERIFIED" if verification["exit_code"] == 0 else "NOT_REPRODUCED"
+            result["state"] = "VERIFIED" if self._marker_matches(verification) else "NOT_REPRODUCED"
         except Exception as error:
             result["errors"].append({"stage": "verification", "type": type(error).__name__, "message": str(error)})
         result["verification_state"] = result["state"]
@@ -197,6 +208,24 @@ class DynamicAnalysisAgent:
             encoding="utf-8",
         )
         return result
+
+    @staticmethod
+    def _marker_command(observed, token):
+        quoted = shlex.quote(observed)
+        # A subshell keeps exit local: the Guest transport must still emit its
+        # completion delimiter. 1 means a condition was not met; read errors
+        # use 2 instead of being swallowed by command substitution in test.
+        return (f'( test -f {quoted} || exit $?; '
+                f'test ! -L {quoted} || exit $?; '
+                f'oob_marker_value=$(cat {quoted}) || exit 2; '
+                f'test "$oob_marker_value" = {shlex.quote(token)} )')
+
+    @staticmethod
+    def _marker_matches(observation):
+        code = observation["exit_code"]
+        if type(code) is not int or code not in (0, 1):
+            raise RuntimeError(f"Marker observation failed (Guest exit code {code}); inspect verification output")
+        return code == 0
 
     @staticmethod
     def _readiness_pending(status):
@@ -246,7 +275,7 @@ class DynamicAnalysisAgent:
             if case.kind == "command_marker":
                 before = self.runtime.guest(session_id, f"test ! -e {quoted} && test ! -L {quoted}")
                 record["events"].append({"before": before, "observed_path": observed})
-                if before["exit_code"] != 0:
+                if not self._marker_matches(before):
                     raise RuntimeError("Marker absence could not be established")
                 marker_checked = True
             replacements = {"token": token, "marker": marker}
@@ -271,9 +300,9 @@ class DynamicAnalysisAgent:
                     request_failed = True
                     break
             if case.kind == "command_marker":
-                after = self.runtime.guest(session_id, f"test -f {quoted} && test ! -L {quoted} && test \"$(cat {quoted})\" = {shlex.quote(token)}")
+                after = self.runtime.guest(session_id, self._marker_command(observed, token))
                 record["events"].append({"verification": after})
-                record["status"] = "VERIFIED" if after["exit_code"] == 0 else ("INSUFFICIENT_EVIDENCE" if request_failed else "NOT_REPRODUCED")
+                record["status"] = "VERIFIED" if self._marker_matches(after) else ("INSUFFICIENT_EVIDENCE" if request_failed else "NOT_REPRODUCED")
             else:
                 record["status"] = "EXECUTION_FAILED" if request_failed else "OBSERVED"
         except Exception as error:

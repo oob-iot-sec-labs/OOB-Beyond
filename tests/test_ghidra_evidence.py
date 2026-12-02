@@ -37,6 +37,7 @@ class GhidraEvidenceTests(unittest.TestCase):
                 'EVIDENCE_JSON|{"sink_function":"system",'
                 '"sink_address":"0x401234","callers":["handle_request"],'
                 '"call_sites":["0x401200"],'
+                    '"call_paths":[{"depth":1,"functions":["handle_request","system"],"call_sites":["0x401200"]}],'
                 '"input_sources":[{"function":"recv","address":"0x400100"}]}\nEVIDENCE_COMPLETE|1\n'
             ),
         )
@@ -48,6 +49,7 @@ class GhidraEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "AUDITED")
         self.assertEqual(len(result["static_evidence"]), 1)
         self.assertEqual(result["static_evidence"][0].callers, ["handle_request"])
+        self.assertEqual(result["static_evidence"][0].call_paths, [["handle_request", "system"]])
         self.assertEqual(result["findings"][0].evidence_refs, ["system@0x401234"])
 
     @patch("agent.nodes.audit.GhidraRunner.analyze")

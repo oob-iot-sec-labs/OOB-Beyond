@@ -74,10 +74,18 @@ for proc in /proc/[0-9]*; do
 done
 printf '\n@TOKEN@:DONE:%s\n' "$incomplete"
 '''.replace("@PORT@", str(port or "")).replace("@HEX@", f"{port:04X}" if port else "").replace("@SERVICE@", service or "").replace("@TOKEN@", token)
-        command = f'''for tool in timeout cat awk readlink head base64 tr; do
- command -v "$tool" >/dev/null 2>&1 || {{ printf '\\n{token}:DEPENDENCY\\n'; exit 0; }}
+        # The guest transport already applies a bounded command timeout.  Do not
+        # require the optional BusyBox `timeout` applet, and report the exact
+        # missing applets so a real guest limitation is diagnosable.
+        command = f'''missing=''
+for tool in cat awk readlink head base64 tr; do
+ command -v "$tool" >/dev/null 2>&1 || missing="${{missing}}${{missing:+,}}$tool"
 done
-timeout 8 sh -c {shlex.quote(script)}'''
+if [ -n "$missing" ]; then
+ printf '\\n{token}:DEPENDENCY:%s\\n' "$missing"
+ exit 0
+fi
+sh -c {shlex.quote(script)}'''
         result = {"status": "FAILED", "session_id": session_id, "port": port,
                   "service": service, "candidates": [], "limitations": [
                       "Snapshot only; process identity must be rechecked before attaching.",
@@ -88,8 +96,11 @@ timeout 8 sh -c {shlex.quote(script)}'''
             if len(output) > 128 * 1024:
                 result["error"] = "Discovery transport exceeded output limit"
                 return result
-            if re.search(r"^" + token + r":DEPENDENCY\r?$", output, re.M):
+            dependency = re.search(r"^" + token + r":DEPENDENCY(?::([A-Za-z0-9_,.-]+))?\r?$", output, re.M)
+            if dependency:
                 result["status"] = "NEEDS_DEPENDENCIES"
+                result["missing_dependencies"] = ((dependency[1] or "").split(",")
+                                                     if dependency[1] else [])
                 return result
             done = re.search(r"^" + token + r":DONE:([01])\r?$", output, re.M)
             if raw.get("exit_code") != 0 or not done:

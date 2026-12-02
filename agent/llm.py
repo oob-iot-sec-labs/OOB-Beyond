@@ -71,13 +71,18 @@ def ask_llm(system_prompt: str, user_prompt: str, *, timeout: float | None = Non
         from langchain_openai import ChatOpenAI
     except ImportError as exc:
         raise RuntimeError("install langchain-openai to enable LLM agents") from exc
-    model = ChatOpenAI(
-        model=os.getenv("IOT_AUDIT_MODEL", "gpt-4.1-mini"),
-        temperature=0,
-        base_url=os.getenv("OPENAI_BASE_URL") or None,
-        reasoning_effort=os.getenv("IOT_AUDIT_REASONING_EFFORT", "medium"),
-        **({"timeout": timeout, "max_retries": 0} if timeout is not None else {}),
-    )
+    model_options = {
+        "model": os.getenv("IOT_AUDIT_MODEL", "gpt-4.1-mini"),
+        "temperature": 0,
+        "base_url": os.getenv("OPENAI_BASE_URL") or None,
+    }
+    # Let compatible providers use their own default unless explicitly set.
+    reasoning_effort = os.getenv("IOT_AUDIT_REASONING_EFFORT")
+    if reasoning_effort:
+        model_options["reasoning_effort"] = reasoning_effort
+    if timeout is not None:
+        model_options.update(timeout=timeout, max_retries=0)
+    model = ChatOpenAI(**model_options)
     try:
         response = model.invoke([
             ("system", system_prompt),

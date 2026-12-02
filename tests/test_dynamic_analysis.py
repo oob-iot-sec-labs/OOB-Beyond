@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -151,6 +152,14 @@ class DynamicTests(unittest.TestCase):
         self.runtime.request.assert_not_called()
         self.assertTrue((self.root / "run.json").exists())
 
+    def test_external_prepare_derives_base_url_after_ready(self):
+        self.emulation.status.return_value = EmulationResult(
+            status="READY", http="http://192.168.100.2:80/")
+        task = ExternalMarkerTask(session_id="emu-123456789abc")
+        descriptor = self.agent.prepare_external(task, self.root / "derived.json")
+        self.assertEqual(descriptor["base_url"], "http://192.168.100.2:80/")
+        self.runtime.request.assert_not_called()
+
     def test_external_verify_checks_and_cleans_marker(self):
         task = ExternalMarkerTask(session_id="emu-123456789abc", base_url="http://127.0.0.1:18080")
         self.agent.prepare_external(task, self.root / "run.json")
@@ -160,6 +169,56 @@ class DynamicTests(unittest.TestCase):
         self.assertIn("test -f", calls[-2].args[1])
         self.assertIn("rm -f", calls[-1].args[1])
         self.runtime.request.assert_not_called()
+
+    def test_external_guest_command_failure_is_not_negative_evidence(self):
+        for code in (2, 127):
+            with self.subTest(exit_code=code):
+                self.runtime.guest.side_effect = None
+                descriptor = self.agent.prepare_external(ExternalMarkerTask(
+                    session_id="emu-123456789abc", base_url="http://localhost"))
+                self.runtime.guest.side_effect = [
+                    {"exit_code": code, "output": "Guest check failed"},
+                    {"exit_code": 0, "output": ""}]
+                result = self.agent.verify_external(descriptor["run_file"])
+                self.assertEqual(result["state"], "FAILED")
+                self.assertEqual(result["verification_state"], "INSUFFICIENT_EVIDENCE")
+                self.assertEqual(result["errors"][0]["stage"], "verification")
+                self.assertFalse(result["cleanup_failed"])
+
+    def test_prepare_guest_check_failure_never_prepares_run(self):
+        self.runtime.guest.return_value = {"exit_code": 127, "output": "check unavailable"}
+        result = self.agent.prepare_external(ExternalMarkerTask(
+            session_id="emu-123456789abc", base_url="http://localhost"))
+        self.assertEqual(result["state"], "FAILED")
+        self.assertIn("Guest exit code 127", result["error"])
+        self.runtime.request.assert_not_called()
+
+    def test_batch_guest_check_failure_stops_further_requests(self):
+        self.runtime.guest.side_effect = [
+            {"exit_code": code, "output": ""} for code in (0, 2, 0)]
+        result = self.agent.run(self.task([marker_case(), marker_case("second")]))
+        self.assertEqual(result["cases"][0]["status"], "EXECUTION_FAILED")
+        self.assertEqual(result["cases"][1]["status"], "NOT_EXECUTED")
+        self.assertEqual(self.runtime.request.call_count, 1)
+
+    def test_marker_shell_protocol_preserves_read_errors_and_transport(self):
+        marker = self.root / "marker with spaces"
+        command = self.agent._marker_command(str(marker), "expected-token")
+        def execute(prefix=""):
+            # The suffix models the transport's completion delimiter, which
+            # must survive both ordinary negatives and read failures.
+            result = subprocess.run(["/bin/sh", "-c", prefix + command +
+                                     '; oob_rc=$?; printf "DONE:%s" "$oob_rc"'],
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0)
+            return result.stdout
+        self.assertEqual(execute(), "DONE:1")
+        marker.write_text("wrong-token")
+        self.assertEqual(execute(), "DONE:1")
+        marker.write_text("expected-token\n")
+        self.assertEqual(execute(), "DONE:0")
+        self.assertEqual(execute("cat() { return 1; }; "), "DONE:2")
+        self.assertEqual(execute("test() { return 127; }; "), "DONE:127")
 
     def test_external_transport_failure_preserves_report_and_attempts_cleanup(self):
         task = ExternalMarkerTask(session_id="emu-123456789abc", base_url="http://localhost")

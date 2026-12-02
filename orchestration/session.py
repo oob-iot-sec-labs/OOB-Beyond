@@ -32,6 +32,9 @@ readiness.reason for waiting/degraded sessions; do not assume they require a mod
 For dynamic work, requests/payloads are sent by the user's Python
 client, never generated or sent here. Ask the user to send their request between
 prepare and verify. Do not verify automatically after prepare.
+For dynamic_prepare, base_url is optional when the action starts or reuses an
+emulation session; after READY, derive it from the session's reported HTTP address.
+Ask for base_url only when the READY result has no usable HTTP address.
 For goal-oriented observation use trace_begin with a service port or exact service
 name. It discovers the guest PID deterministically; never interpret a port as PID.
 Start requested firmware emulation first, then use the returned session_id. Manage

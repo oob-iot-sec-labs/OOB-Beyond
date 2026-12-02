@@ -90,7 +90,8 @@ class ExternalMarkerTask(StrictModel):
     schema_version: Literal[1] = 1
     session_id: str | None = Field(default=None, pattern=r"^emu-[0-9a-f]{12}$")
     emulation: EmulationTask | None = None
-    base_url: str
+    # Chat can derive this from the READY emulation result.
+    base_url: str | None = None
     case_id: str = Field(default="external-marker", pattern=r"^[A-Za-z0-9_.-]{1,80}$")
     title: str = Field(default="External marker verification", min_length=1, max_length=200)
     marker_root: Literal["/tmp", "/firmware/tmp"] = "/firmware/tmp"
@@ -102,6 +103,8 @@ class ExternalMarkerTask(StrictModel):
         from urllib.parse import urlsplit
         if (self.session_id is None) == (self.emulation is None):
             raise ValueError("Provide exactly one of session_id or emulation")
+        if self.base_url is None:
+            return self
         parsed = urlsplit(self.base_url)
         if parsed.port is not None and not 1 <= parsed.port <= 65535:
             raise ValueError("Invalid target port")

@@ -46,7 +46,9 @@ class ServiceDiscoveryTests(unittest.TestCase):
         self.assertEqual(GuestServiceDiscovery(Runtime()).discover(SESSION, port=80)["status"], "NOT_FOUND")
         for runtime in (Runtime(done=None), Runtime(code=124)):
             self.assertEqual(GuestServiceDiscovery(runtime).discover(SESSION, port=80)["status"], "FAILED")
-        self.assertEqual(GuestServiceDiscovery(Runtime(dependency=True)).discover(SESSION, port=80)["status"], "NEEDS_DEPENDENCIES")
+        result = GuestServiceDiscovery(Runtime(dependency=True)).discover(SESSION, port=80)
+        self.assertEqual(result["status"], "NEEDS_DEPENDENCIES")
+        self.assertEqual(result["missing_dependencies"], [])
 
     def test_inputs_rejected_before_execution(self):
         runtime = Runtime()

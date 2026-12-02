@@ -28,6 +28,7 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(ask_llm("rules", "question"), "answer")
             sdk.ChatOpenAI.return_value.invoke.assert_called_once_with(
                 [("system", "rules"), ("human", "question")])
+            self.assertNotIn("reasoning_effort", sdk.ChatOpenAI.call_args.kwargs)
         self.assertEqual(records[0]["cached_tokens"], 64)
         self.assertEqual(records[0]["input_tokens"], 100)
         self.assertEqual(records[0]["raw_usage_metadata"], usage)
@@ -52,6 +53,12 @@ class UsageTests(unittest.TestCase):
         with self.model(response), capture_usage(records.append):
             ask_llm("", "")
         self.assertEqual(records[-1]["cached_tokens"], 80)
+
+    def test_explicit_reasoning_effort_is_forwarded(self):
+        with self.model(SimpleNamespace(content="ok")) as sdk, \
+                patch.dict("os.environ", {"IOT_AUDIT_REASONING_EFFORT": "high"}):
+            ask_llm("", "")
+            self.assertEqual(sdk.ChatOpenAI.call_args.kwargs["reasoning_effort"], "high")
 
     def test_missing_and_malformed_metadata_is_unknown(self):
         for response in [SimpleNamespace(content="ok"), MagicMock(content="ok"),

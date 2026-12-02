@@ -342,7 +342,7 @@ READY status supplies a verified SSH command. Host keys are pinned using keys co
 
 ### LLM-assisted guest adaptation
 
-Use the existing project `.env` configuration: OPENAI_API_KEY, OPENAI_BASE_URL, IOT_AUDIT_MODEL and IOT_AUDIT_REASONING_EFFORT (medium when unspecified). The shared model client and environment loader are reused; emulation does not maintain another credential/model configuration. Credentials are inherited by the worker, never placed in session JSON, the guest or model prompts. Model event logs record request outcome, model name and reasoning setting, not API keys.
+Use the existing project `.env` configuration: OPENAI_API_KEY, OPENAI_BASE_URL and IOT_AUDIT_MODEL. `IOT_AUDIT_REASONING_EFFORT` is optional; when omitted, the provider's default reasoning policy is used, and when set it is passed through explicitly. The shared model client and environment loader are reused; emulation does not maintain another credential/model configuration. Credentials are inherited by the worker, never placed in session JSON, the guest or model prompts. Model event logs record request outcome, model name and reasoning setting, not API keys.
 
 ```sh
 venv/bin/python main.py emulate firmware/example.bin --adapt --goal "Start and maintain the target network service" --expect-process httpd --expect-port 80

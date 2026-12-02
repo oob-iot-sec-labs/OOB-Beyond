@@ -85,7 +85,7 @@ class ContextTests(unittest.TestCase):
     def test_usage_display_distinguishes_missing_and_zero(self):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream):
-            Presenter().usage([{'cached_tokens': None}, {'cached_tokens': 0}])
+            Presenter(verbose_usage=True).usage([{'cached_tokens': None}, {'cached_tokens': 0}])
         self.assertIn('缓存读取 未知', stream.getvalue())
         self.assertIn('缓存读取 0', stream.getvalue())
 
